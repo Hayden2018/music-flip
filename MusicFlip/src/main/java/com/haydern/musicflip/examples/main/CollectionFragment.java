@@ -50,6 +50,7 @@ public class CollectionFragment extends Fragment {
     private ExecutorService thumbnailExecutor;
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private int renderGeneration = 0;
+    private String[] lastRenderedFiles;
 
     public CollectionFragment() {
         // Required empty public constructor
@@ -99,12 +100,21 @@ public class CollectionFragment extends Fragment {
         FloatingActionButton addButton = view.findViewById(R.id.add_doc);
         addButton.setOnClickListener((View v) -> getContentLauncher.launch("application/pdf"));
 
-        renderItems();
+        renderItems(true);
+    }
+
+    @Override
+    public void onHiddenChanged(boolean hidden) {
+        super.onHiddenChanged(hidden);
+        if (!hidden) {
+            renderItems(false);
+        }
     }
 
     @Override
     public void onDestroyView() {
         renderGeneration++;
+        lastRenderedFiles = null;
         mainHandler.removeCallbacksAndMessages(null);
         super.onDestroyView();
     }
@@ -118,18 +128,24 @@ public class CollectionFragment extends Fragment {
         super.onDestroy();
     }
 
-    private void renderItems() {
+    private void renderItems(boolean force) {
         View root = getView();
         if (activity == null || root == null) {
             return;
         }
 
-        final int generation = ++renderGeneration;
         String[] files = activity.fileList();
         files = Arrays.stream(files)
                 .filter(f -> Files.getFileExtension(f).equalsIgnoreCase("pdf"))
                 .sorted(String::compareToIgnoreCase)
                 .toArray(String[]::new);
+
+        if (!force && Arrays.equals(files, lastRenderedFiles)) {
+            return;
+        }
+        lastRenderedFiles = files;
+
+        final int generation = ++renderGeneration;
 
         FlexboxLayout flexboxLayout = root.findViewById(R.id.collection);
         flexboxLayout.removeAllViews();
@@ -209,7 +225,7 @@ public class CollectionFragment extends Fragment {
                     File source = new File(activity.getFilesDir(), fileName);
                     File target = new File(activity.getFilesDir(), safeName);
                     if (source.renameTo(target)) {
-                        renderItems();
+                        renderItems(true);
                     }
                 });
         return builder.create();
@@ -227,7 +243,7 @@ public class CollectionFragment extends Fragment {
                     if (activity == null) return;
                     File f = new File(activity.getFilesDir(), fileName);
                     if (f.delete()) {
-                        renderItems();
+                        renderItems(true);
                     }
                 });
         return builder.create();

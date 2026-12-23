@@ -23,7 +23,10 @@ import androidx.appcompat.app.AppCompatActivity;
 import androidx.appcompat.app.AppCompatDelegate;
 import androidx.core.app.ActivityCompat;
 import androidx.core.content.ContextCompat;
+import androidx.fragment.app.Fragment;
+import androidx.fragment.app.FragmentManager;
 import androidx.fragment.app.FragmentTransaction;
+import androidx.lifecycle.Lifecycle;
 import androidx.preference.PreferenceManager;
 
 import com.google.android.material.bottomnavigation.BottomNavigationView;
@@ -41,6 +44,10 @@ import java.util.Calendar;
 import java.util.Date;
 import java.util.List;
 import java.util.Locale;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 
 import static android.content.Intent.ACTION_VIEW;
 import static androidx.appcompat.app.AppCompatDelegate.MODE_NIGHT_FOLLOW_SYSTEM;
@@ -51,10 +58,16 @@ public class MainActivity extends AppCompatActivity implements BottomNavigationV
 
     private static final String TAG = "MainActivity";
     private static final int REQUEST_POST_NOTIFICATIONS = 1001;
+    private static final String TAG_VIEW = "tab_view";
+    private static final String TAG_COLLECTION = "tab_collection";
+    private static final String TAG_SETTINGS = "tab_settings";
+    private static final String STATE_CURRENT_TAB = "current_tab";
 
     private FaceMesh facemesh;
     private CameraInput cameraInput;
     private SVMDetector detector;
+    private final ExecutorService cameraCloseExecutor = Executors.newSingleThreadExecutor();
+    private Future<?> pendingCameraClose;
 
     public boolean detectionEnable = true;
     public boolean blinkEnable = false;
@@ -95,11 +108,12 @@ public class MainActivity extends AppCompatActivity implements BottomNavigationV
         SETTING
     }
 
-    Enum<Current> current = Current.VIEW;
+    Current current = Current.VIEW;
 
-    public ViewFragment viewFragment = new ViewFragment();
-    public CollectionFragment collectionFragment = new CollectionFragment();
-    public SettingsFragment settingFragment = new SettingsFragment();
+    public ViewFragment viewFragment;
+    public CollectionFragment collectionFragment;
+    public SettingsFragment settingFragment;
+    private Fragment activeFragment;
 
     private BottomNavigationView bottomNavigationView;
 
@@ -118,15 +132,95 @@ public class MainActivity extends AppCompatActivity implements BottomNavigationV
             setupNotification();
         }
 
-        bottomNavigationView = findViewById(R.id.bottom_navigation);
-        bottomNavigationView.setOnNavigationItemSelectedListener(this);
-        bottomNavigationView.setSelectedItemId(R.id.view_button);
-
         detector = new SVMDetector(getResources());
         loadSettings();
         setupDetectionPipeline();
 
+        initFragments(savedInstanceState);
+
+        bottomNavigationView = findViewById(R.id.bottom_navigation);
+        bottomNavigationView.setSelectedItemId(menuIdForTab(current));
+        bottomNavigationView.setOnNavigationItemSelectedListener(this);
+
         handleIncomingPdfIntent(getIntent());
+    }
+
+    @Override
+    protected void onSaveInstanceState(@NonNull Bundle outState) {
+        super.onSaveInstanceState(outState);
+        outState.putString(STATE_CURRENT_TAB, current.name());
+    }
+
+    private void initFragments(Bundle savedInstanceState) {
+        FragmentManager fm = getSupportFragmentManager();
+        viewFragment = (ViewFragment) fm.findFragmentByTag(TAG_VIEW);
+        collectionFragment = (CollectionFragment) fm.findFragmentByTag(TAG_COLLECTION);
+        settingFragment = (SettingsFragment) fm.findFragmentByTag(TAG_SETTINGS);
+
+        if (savedInstanceState != null) {
+            String savedTab = savedInstanceState.getString(STATE_CURRENT_TAB);
+            if (savedTab != null) {
+                try {
+                    current = Current.valueOf(savedTab);
+                } catch (IllegalArgumentException ignored) {
+                    current = Current.VIEW;
+                }
+            }
+        }
+
+        if (viewFragment == null) {
+            viewFragment = new ViewFragment();
+            FragmentTransaction tx = fm.beginTransaction()
+                    .add(R.id.fragment, viewFragment, TAG_VIEW);
+            if (current != Current.VIEW) {
+                tx.hide(viewFragment);
+                tx.setMaxLifecycle(viewFragment, Lifecycle.State.STARTED);
+            }
+            tx.commit();
+        }
+
+        activeFragment = fragmentForTab(current);
+        if (activeFragment == null) {
+            current = Current.VIEW;
+            activeFragment = viewFragment;
+        }
+        setTitle(titleForTab(current));
+    }
+
+    private int menuIdForTab(Current tab) {
+        switch (tab) {
+            case COLLECTION:
+                return R.id.collections_button;
+            case SETTING:
+                return R.id.settings_button;
+            case VIEW:
+            default:
+                return R.id.view_button;
+        }
+    }
+
+    private int titleForTab(Current tab) {
+        switch (tab) {
+            case COLLECTION:
+                return R.string.collections_title;
+            case SETTING:
+                return R.string.setting_title;
+            case VIEW:
+            default:
+                return R.string.view_title;
+        }
+    }
+
+    private Fragment fragmentForTab(Current tab) {
+        switch (tab) {
+            case COLLECTION:
+                return collectionFragment;
+            case SETTING:
+                return settingFragment;
+            case VIEW:
+            default:
+                return viewFragment;
+        }
     }
 
     @Override
@@ -196,6 +290,7 @@ public class MainActivity extends AppCompatActivity implements BottomNavigationV
     @Override
     protected void onDestroy() {
         closeCamera();
+        cameraCloseExecutor.shutdownNow();
         if (facemesh != null) {
             facemesh.close();
             facemesh = null;
@@ -211,31 +306,78 @@ public class MainActivity extends AppCompatActivity implements BottomNavigationV
 
     @Override
     public boolean onNavigationItemSelected(@NonNull MenuItem item) {
-        FragmentTransaction transaction = getSupportFragmentManager().beginTransaction();
-
         switch (item.getItemId()) {
             case R.id.collections_button:
-                current = Current.COLLECTION;
-                transaction.replace(R.id.fragment, collectionFragment).commit();
-                closeCamera();
-                setTitle(R.string.collections_title);
+                switchToTab(Current.COLLECTION);
                 return true;
 
             case R.id.view_button:
-                current = Current.VIEW;
-                transaction.replace(R.id.fragment, viewFragment).commit();
-                if (detectionEnable) startCamera();
-                setTitle(R.string.view_title);
+                switchToTab(Current.VIEW);
                 return true;
 
             case R.id.settings_button:
-                current = Current.SETTING;
-                transaction.replace(R.id.fragment, settingFragment).commit();
-                closeCamera();
-                setTitle(R.string.setting_title);
+                switchToTab(Current.SETTING);
                 return true;
         }
         return false;
+    }
+
+    private void switchToTab(Current target) {
+        if (target == current && activeFragment != null) {
+            return;
+        }
+
+        Fragment targetFragment;
+        String tag;
+        switch (target) {
+            case COLLECTION:
+                if (collectionFragment == null) {
+                    collectionFragment = new CollectionFragment();
+                }
+                targetFragment = collectionFragment;
+                tag = TAG_COLLECTION;
+                break;
+            case SETTING:
+                if (settingFragment == null) {
+                    settingFragment = new SettingsFragment();
+                }
+                targetFragment = settingFragment;
+                tag = TAG_SETTINGS;
+                break;
+            case VIEW:
+            default:
+                if (viewFragment == null) {
+                    viewFragment = new ViewFragment();
+                }
+                targetFragment = viewFragment;
+                tag = TAG_VIEW;
+                break;
+        }
+
+        FragmentTransaction transaction = getSupportFragmentManager().beginTransaction();
+        if (activeFragment != null && activeFragment != targetFragment) {
+            transaction.hide(activeFragment);
+            transaction.setMaxLifecycle(activeFragment, Lifecycle.State.STARTED);
+        }
+        if (!targetFragment.isAdded()) {
+            transaction.add(R.id.fragment, targetFragment, tag);
+        } else {
+            transaction.show(targetFragment);
+        }
+        transaction.setMaxLifecycle(targetFragment, Lifecycle.State.RESUMED);
+        transaction.commit();
+
+        activeFragment = targetFragment;
+        current = target;
+
+        if (target == Current.VIEW) {
+            if (detectionEnable) {
+                startCamera();
+            }
+        } else {
+            closeCameraAsync();
+        }
+        setTitle(titleForTab(target));
     }
 
     @Override
@@ -324,10 +466,28 @@ public class MainActivity extends AppCompatActivity implements BottomNavigationV
         );
     }
 
+    private void closeCameraAsync() {
+        final CameraInput toClose = cameraInput;
+        if (toClose == null) {
+            return;
+        }
+        cameraInput = null;
+        pendingCameraClose = cameraCloseExecutor.submit(toClose::close);
+    }
+
     private void closeCamera() {
-        if (cameraInput != null) {
-            cameraInput.close();
+        final CameraInput toClose = cameraInput;
+        if (toClose != null) {
             cameraInput = null;
+            toClose.close();
+        }
+        if (pendingCameraClose != null) {
+            try {
+                pendingCameraClose.get(2, TimeUnit.SECONDS);
+            } catch (Exception e) {
+                Log.w(TAG, "Interrupted while waiting for camera close", e);
+            }
+            pendingCameraClose = null;
         }
     }
 
